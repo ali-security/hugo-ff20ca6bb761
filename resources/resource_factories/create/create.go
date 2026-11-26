@@ -16,13 +16,19 @@
 package create
 
 import (
+	"context"
 	"errors"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
+
+	"golang.org/x/net/http/httpproxy"
 
 	"github.com/bep/helpers/contexthelpers"
 
@@ -40,6 +46,7 @@ import (
 
 	"github.com/gohugoio/hugo/common/hugio"
 	"github.com/gohugoio/hugo/common/tasks"
+	"github.com/gohugoio/hugo/config/security"
 	"github.com/gohugoio/hugo/resources"
 	"github.com/gohugoio/hugo/resources/resource"
 )
@@ -62,6 +69,7 @@ type contextKey uint8
 
 const (
 	contextKeyResourceID contextKey = iota
+	contextKeyProxyURL
 )
 
 // New creates a new Client with the given specification.
@@ -126,11 +134,76 @@ func New(rs *resources.Spec) *Client {
 				Transport: &transport{
 					Cfg:    rs.Cfg,
 					Logger: rs.Logger,
+					base:   newSecureBaseTransport(rs.ExecHelper.Sec()),
 				},
 			},
 		},
 		cacheGetResource: fileCache,
 	}
+}
+
+func newSecureBaseTransport(sec security.Config) http.RoundTripper {
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	secureDialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control: func(network, address string, _ syscall.RawConn) error {
+			return sec.CheckAllowedHTTPAddress(network, address)
+		},
+	}
+	base.Proxy = nil
+	base.DialContext = secureDialer.DialContext
+
+	if !sec.HTTP.ProxyFromEnvironment {
+		return base
+	}
+
+	proxyFromCtx := func(ctx context.Context) *url.URL {
+		u, _ := ctx.Value(contextKeyProxyURL).(*url.URL)
+		return u
+	}
+	base.Proxy = func(req *http.Request) (*url.URL, error) {
+		return proxyFromCtx(req.Context()), nil
+	}
+	proxyDialer := &net.Dialer{Timeout: secureDialer.Timeout, KeepAlive: secureDialer.KeepAlive}
+	base.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if u := proxyFromCtx(ctx); u != nil && canonicalAddr(u) == addr {
+			return proxyDialer.DialContext(ctx, network, addr)
+		}
+		return secureDialer.DialContext(ctx, network, addr)
+	}
+	return &proxyTransport{base: base, proxyFunc: httpproxy.FromEnvironment().ProxyFunc()}
+}
+
+type proxyTransport struct {
+	base      *http.Transport
+	proxyFunc func(*url.URL) (*url.URL, error)
+}
+
+func (t *proxyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	u, err := t.proxyFunc(req.URL)
+	if err != nil {
+		return nil, err
+	}
+	if u != nil {
+		req = req.WithContext(context.WithValue(req.Context(), contextKeyProxyURL, u))
+	}
+	return t.base.RoundTrip(req)
+}
+
+func canonicalAddr(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		switch u.Scheme {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		case "socks5", "socks5h":
+			port = "1080"
+		}
+	}
+	return net.JoinHostPort(u.Hostname(), port)
 }
 
 // Copy copies r to the new targetPath.

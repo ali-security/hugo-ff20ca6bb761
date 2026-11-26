@@ -14,9 +14,16 @@
 package create
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	qt "github.com/frankban/quicktest"
+
+	"github.com/gohugoio/hugo/config"
+	"github.com/gohugoio/hugo/config/security"
 )
 
 func TestDecodeRemoteOptions(t *testing.T) {
@@ -133,4 +140,97 @@ func TestRemoteResourceKeys(t *testing.T) {
 	check("foo", map[string]any{"key": "12345", "bar": "baz"}, "14335752410685132726", "5783339285578751849")
 	check("asdf", map[string]any{"key": "1234", "bar": "asdf"}, "15578353952571222948", "15615023578599429261")
 	check("asdf", map[string]any{"key": "12345", "bar": "asdf"}, "14335752410685132726", "15615023578599429261")
+}
+
+func TestSecureBaseTransportBlocksInternalAddress(t *testing.T) {
+	t.Parallel()
+
+	c := qt.New(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("secret"))
+	}))
+	t.Cleanup(srv.Close)
+
+	req, err := http.NewRequest("GET", srv.URL, nil)
+	c.Assert(err, qt.IsNil)
+
+	_, err = newSecureBaseTransport(security.DefaultConfig).RoundTrip(req)
+	c.Assert(err, qt.IsNotNil)
+	c.Assert(security.IsAccessDenied(err), qt.IsTrue)
+
+	sec, err := security.DecodeConfig(config.FromTOMLConfigString(`
+[security.http]
+urls = ['.*']
+`))
+	c.Assert(err, qt.IsNil)
+	resp, err := newSecureBaseTransport(sec).RoundTrip(req)
+	c.Assert(err, qt.IsNil)
+	resp.Body.Close()
+}
+
+func TestSecureBaseTransportProxyFromEnvironment(t *testing.T) {
+	c := qt.New(t)
+
+	var proxyHits, targetHits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.Write([]byte("via proxy"))
+	}))
+	t.Cleanup(proxy.Close)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.Write([]byte("direct"))
+	}))
+	t.Cleanup(target.Close)
+
+	t.Setenv("HTTP_PROXY", proxy.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	decode := func(toml string) security.Config {
+		sec, err := security.DecodeConfig(config.FromTOMLConfigString(toml))
+		c.Assert(err, qt.IsNil)
+		return sec
+	}
+	fetch := func(sec security.Config, u string) (string, error) {
+		req, err := http.NewRequest("GET", u, nil)
+		c.Assert(err, qt.IsNil)
+		resp, err := newSecureBaseTransport(sec).RoundTrip(req)
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		c.Assert(err, qt.IsNil)
+		return string(b), nil
+	}
+
+	body, err := fetch(decode(`
+[security.http]
+urls = ['.*']
+`), target.URL)
+	c.Assert(err, qt.IsNil)
+	c.Assert(body, qt.Equals, "direct")
+	c.Assert(proxyHits.Load(), qt.Equals, int32(0))
+	c.Assert(targetHits.Load(), qt.Equals, int32(1))
+
+	body, err = fetch(decode(`
+[security.http]
+proxyFromEnvironment = true
+`), "http://example.com/")
+	c.Assert(err, qt.IsNil)
+	c.Assert(body, qt.Equals, "via proxy")
+	c.Assert(proxyHits.Load(), qt.Equals, int32(1))
+	c.Assert(targetHits.Load(), qt.Equals, int32(1))
+
+	for _, u := range []string{target.URL, proxy.URL} {
+		_, err = fetch(decode(`
+[security.http]
+proxyFromEnvironment = true
+`), u)
+		c.Assert(security.IsAccessDenied(err), qt.IsTrue, qt.Commentf(u))
+	}
+	c.Assert(proxyHits.Load(), qt.Equals, int32(1))
+	c.Assert(targetHits.Load(), qt.Equals, int32(1))
 }
